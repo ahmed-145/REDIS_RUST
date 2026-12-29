@@ -1,138 +1,222 @@
-use std::usize;
+use crate::database::{Bytes, Database};
+use tokio::time::{Duration, Instant};
 
-use crate::database::db::Database;
+#[derive(Default, Clone)]
+pub struct Engine(Database);
+type Reply = Result<Bytes, &'static str>;
 
-pub async fn command_parser(db: &Database, command: &str) -> Result<String, String> {
-    let splitted_commad: Vec<&str> = command.split_whitespace().collect();
-
-    match splitted_commad.as_slice() {
-        ["SET", key, value, "EXP", ttl] => {
-            let ttl = ttl
-                .parse::<u64>()
-                .map_err(|_| "Invalid time to live value")?;
-            db.set(key.to_string(), value.to_string(), Some(ttl)).await;
-            Ok("+OK\r\n".to_string())
-        }
-        ["SET", key, value] => {
-            db.set(key.to_string(), value.to_string(), None).await;
-            Ok("+OK\r\n".to_string())
-        }
-        ["GET", key] => {
-            if let Some(value) = db.get(key).await {
-                Ok(format!("${}\r\n{}\r\n", value.len(), value))
-            } else {
-                Ok("$-1\r\n".to_string())
-            }
-        }
-        ["DEL", key] => Ok(format!(":{}\r\n", u8::from(db.delete(key).await))),
-        //LIST
-        ["LPUSH", key, value] => {
-            db.lpush(key.to_string(), value.to_string()).await;
-            Ok("+OK\r\n".to_string())
-        }
-        ["RPUSH", key, value] => {
-            db.rpush(key.to_string(), value.to_string()).await;
-            Ok("+OK\r\n".to_string())
-        }
-        ["LPOP", key] => {
-            if let Some(value) = db.lpop(key).await {
-                Ok(format!("${}\r\n{}\r\n", value.len(), value))
-            } else {
-                Ok("+OK\r\n".to_string())
-            }
-        }
-        ["RPOP", key] => {
-            if let Some(value) = db.rpop(key).await {
-                Ok(format!("${}\r\n{}\r\n", value.len(), value))
-            } else {
-                Ok("+OK\r\n".to_string())
-            }
-        }
-        ["LRANGE", key, start, end] => {
-            let start = start.parse::<usize>().map_err(|_| "Invalid start index")?;
-            let end = end.parse::<usize>().map_err(|_| "Invalid start index")?;
-
-            if end < start {
-                return Err("End index must not be less than start index".to_string());
-            }
-
-            if let Some(list) = db.lrange(start, end, key).await {
-                let mut response = format!("*{}\r\n", list.len());
-                for item in list {
-                    response.push_str(&format!("${}\r\n{}\r\n", item.len(), item))
-                }
-                Ok(response)
-            } else {
-                Ok("NOT FOUND\r\n".to_string())
-            }
-        }
-        //SET
-        ["SADD", key, value] => {
-            let add = db.sadd(key.to_string(), value.to_string()).await;
-            Ok(format!("${}\r\n", if add { 1 } else { 0 }))
-        }
-
-        ["SREM", key, value] => {
-            let add = db.srem(key, value).await;
-            Ok(format!("${}\r\n", if add { 1 } else { 0 }))
-        }
-
-        ["SMEMBERS", key] => {
-            if let Some(list) = db.smembers(key).await {
-                let mut response = format!("*{}\r\n", list.len());
-                for item in list {
-                    response.push_str(&format!("${}\r\n{}\r\n", item.len(), item))
-                }
-                Ok(response)
-            } else {
-                Ok("NOT FOUND\r\n".to_string())
-            }
-        }
-
-        ["SISMEMBER", key, member] => Ok(format!(
-            ":{}\r\n",
-            u8::from(db.sismember(key, member).await)
-        )),
-
-        //Ordered SET
-        ["ZADD", key, score, member] => {
-            let score = score.parse::<f64>().map_err(|_| "Invalid score")?;
-            let added = db.zadd(key.to_string(), score, member.to_string()).await;
-            Ok(format!(":{}\r\n", if added { 1 } else { 0 }))
-        }
-
-        ["ZREM", key, member] => {
-            let removed = db.zrem(&key.to_string(), member.to_string()).await;
-            Ok(format!(":{}\r\n", if removed { 1 } else { 0 }))
-        }
-        ["ZRANGE", key, start, end] => {
-            let start = start.parse::<usize>().map_err(|_| "Invalid start index")?;
-            let end = end.parse::<usize>().map_err(|_| "Invalid end index")?;
-            if end < start {
-                return Err("End index must not be less than start index".to_string());
-            }
-
-            if let Some(members) = db.zrange(&key.to_string(), start, end).await {
-                let mut response = format!("*{}\r\n", members.len());
-                for member in members {
-                    response.push_str(&format!("${}\r\n{}\r\n", member.len(), member));
-                }
-                Ok(response)
-            } else {
-                Ok("$-1\r\n".to_string())
-            }
-        }
-        ["ZSCORE", key, member] => {
-            if let Some(score) = db.zscore(key, member).await {
-                let score_str = score.to_string();
-                Ok(format!("${}\r\n{}\r\n", score_str.len(), score_str))
-            } else {
-                Ok("$-1\r\n".to_string())
-            }
-        }
-
-        _ => Ok("-ERR\r\nUnknow commnd, please try again!!".to_string()),
+fn integer(n: i64) -> Bytes {
+    format!(":{n}\r\n").into_bytes()
+}
+fn bulk(value: Option<&[u8]>) -> Bytes {
+    let Some(v) = value else {
+        return b"$-1\r\n".to_vec();
+    };
+    [format!("${}\r\n", v.len()).as_bytes(), v, b"\r\n"].concat()
+}
+fn array(values: Vec<Bytes>) -> Bytes {
+    let mut out = format!("*{}\r\n", values.len()).into_bytes();
+    for v in values {
+        out.extend(bulk(Some(&v)));
     }
+    out
+}
+// Only numeric arguments are text. Keys and payloads stay as bytes.
+fn number<T: std::str::FromStr>(bytes: &[u8], error: &'static str) -> Result<T, &'static str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(error)
+}
+fn range(start: &[u8], end: &[u8], len: usize) -> Result<(usize, usize), &'static str> {
+    let start: usize = number(start, "Invalid start index")?;
+    let end = if end == b"-1" {
+        len
+    } else {
+        let last: usize = number(end, "Invalid end index")?;
+        if last < start {
+            return Err("End index must not be less than start index");
+        }
+        last.saturating_add(1)
+    };
+    Ok((start, end.saturating_sub(start)))
+}
+
+impl Engine {
+    pub async fn execute(&self, args: &[Bytes]) -> Bytes {
+        self.run(args)
+            .await
+            .unwrap_or_else(|e| format!("-ERR {e}\r\n").into_bytes())
+    }
+
+    async fn run(&self, args: &[Bytes]) -> Reply {
+        let Some((name, rest)) = args.split_first() else {
+            return Err("empty command");
+        };
+        let name = name.to_ascii_uppercase();
+        let cmd = name.as_slice();
+        let arity = "wrong number of arguments";
+        let valid = match cmd {
+            b"GET" | b"DEL" | b"EXISTS" | b"INCR" | b"LPOP" | b"RPOP" | b"SMEMBERS" => {
+                rest.len() == 1
+            }
+            b"LPUSH" | b"RPUSH" | b"SADD" | b"SREM" | b"SISMEMBER" | b"ZREM" | b"ZSCORE" => {
+                rest.len() == 2
+            }
+            b"ZADD" | b"LRANGE" => rest.len() == 3,
+            b"SET" => rest.len() == 2 || (rest.len() == 4 && rest[2].eq_ignore_ascii_case(b"EXP")),
+            b"ZRANGE" => {
+                rest.len() == 3 || (rest.len() == 4 && rest[3].eq_ignore_ascii_case(b"WITHSCORES"))
+            }
+            _ => return Err("unknown command"),
+        };
+        if !valid {
+            return Err(arity);
+        }
+        let key = &rest[0];
+        if cmd == b"GET" {
+            return Ok(bulk(self.0.get(key).await.as_deref()));
+        }
+        let mut db = self.0.store.write().await;
+        db.purge(key);
+        match cmd {
+            b"SET" => {
+                if let Some(ttl) = rest.get(3) {
+                    let error = "Invalid time to live value";
+                    let deadline = Instant::now()
+                        .checked_add(Duration::from_secs(number(ttl, error)?))
+                        .ok_or(error)?;
+                    db.expiry.insert(key.clone(), deadline);
+                } else {
+                    db.expiry.remove(key);
+                }
+                db.strings.insert(key.clone(), rest[1].clone());
+                Ok(b"+OK\r\n".to_vec())
+            }
+            b"INCR" => {
+                let error = "value is not an integer or out of range";
+                let old: i64 = db
+                    .strings
+                    .get(key)
+                    .map(|v| number(v, error))
+                    .transpose()?
+                    .unwrap_or(0);
+                let next = old.checked_add(1).ok_or(error)?;
+                db.strings
+                    .insert(key.clone(), next.to_string().into_bytes());
+                Ok(integer(next))
+            }
+            b"DEL" => Ok(integer(db.delete(key) as i64)),
+            b"EXISTS" => Ok(integer(db.exists(key) as i64)),
+            b"LPUSH" | b"RPUSH" => {
+                let list = db.lists.entry(key.clone()).or_default();
+                if cmd == b"LPUSH" {
+                    list.push_front(rest[1].clone())
+                } else {
+                    list.push_back(rest[1].clone())
+                }
+                Ok(integer(list.len() as i64))
+            }
+            b"LPOP" | b"RPOP" => {
+                let value = db.lists.get_mut(key).and_then(|list| {
+                    if cmd == b"LPOP" {
+                        list.pop_front()
+                    } else {
+                        list.pop_back()
+                    }
+                });
+                if db.lists.get(key).is_some_and(|l| l.is_empty()) {
+                    db.lists.remove(key);
+                }
+                Ok(bulk(value.as_deref()))
+            }
+            b"LRANGE" => {
+                let list = db.lists.get(key);
+                let (start, count) = range(&rest[1], &rest[2], list.map_or(0, |l| l.len()))?;
+                Ok(array(
+                    list.into_iter()
+                        .flatten()
+                        .skip(start)
+                        .take(count)
+                        .cloned()
+                        .collect(),
+                ))
+            }
+            b"SADD" => Ok(integer(
+                db.sets
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(rest[1].clone()) as i64,
+            )),
+            b"SREM" => {
+                let removed = db.sets.get_mut(key).is_some_and(|s| s.remove(&rest[1]));
+                if db.sets.get(key).is_some_and(|s| s.is_empty()) {
+                    db.sets.remove(key);
+                }
+                Ok(integer(removed as i64))
+            }
+            b"SISMEMBER" => Ok(integer(
+                db.sets.get(key).is_some_and(|s| s.contains(&rest[1])) as i64,
+            )),
+            b"SMEMBERS" => Ok(array(
+                db.sets.get(key).into_iter().flatten().cloned().collect(),
+            )),
+            b"ZADD" => {
+                let score: f64 = number(&rest[1], "Invalid score")?;
+                if score.is_nan() {
+                    return Err("Invalid score");
+                }
+                Ok(integer(
+                    db.sorted
+                        .entry(key.clone())
+                        .or_default()
+                        .add(rest[2].clone(), score) as i64,
+                ))
+            }
+            b"ZREM" => {
+                let removed = db.sorted.get_mut(key).is_some_and(|s| s.remove(&rest[1]));
+                if db.sorted.get(key).is_some_and(|s| s.ordered.is_empty()) {
+                    db.sorted.remove(key);
+                }
+                Ok(integer(removed as i64))
+            }
+            b"ZSCORE" => {
+                let score = db
+                    .sorted
+                    .get(key)
+                    .and_then(|s| s.score(&rest[1]))
+                    .map(|n| n.to_string().into_bytes());
+                Ok(bulk(score.as_deref()))
+            }
+            b"ZRANGE" => {
+                let sorted = db.sorted.get(key).map(|s| &s.ordered);
+                let (start, count) = range(&rest[1], &rest[2], sorted.map_or(0, |s| s.len()))?;
+                let mut values = Vec::new();
+                for (score, member) in sorted.into_iter().flatten().skip(start).take(count) {
+                    values.push(member.clone());
+                    if rest.len() == 4 {
+                        values.push(score.to_string().into_bytes())
+                    }
+                }
+                Ok(array(values))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+async fn command_parser(db: &Database, command: &str) -> Result<String, String> {
+    let line = format!("{command}\r\n");
+    let args = crate::protocol::read_request(&mut line.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    Engine(db.clone())
+        .run(&args)
+        .await
+        .map(|v| String::from_utf8(v).unwrap())
+        .map_err(str::to_owned)
 }
 
 #[cfg(test)]
