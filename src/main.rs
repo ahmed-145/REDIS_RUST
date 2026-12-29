@@ -1,13 +1,8 @@
-use self::server::create_server;
-
-mod command;
-mod database;
-mod server;
+use tokio::net::TcpListener;
 
 #[tokio::main]
-async fn main() {
-    let add = "127.0.0.1:7635";
-    eprintln!("Server will start at {:?}", add);
-    //start server
-    create_server(add).await;
+async fn main() -> std::io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:7635").await?;
+    eprintln!("Listening on {}", listener.local_addr()?);
+    redis_like_features::server::serve(listener).await
 }

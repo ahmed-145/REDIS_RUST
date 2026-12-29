@@ -1,32 +1,25 @@
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-use tokio::spawn;
+use crate::{command::Engine, protocol::read_request};
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 
-use crate::command::command_parser;
-use crate::database::db::Database;
-
-pub async fn create_server(add: &str) {
-    let listner = TcpListener::bind(add).await.unwrap();
-    let db = Database::new();
-
+pub async fn serve(listener: TcpListener) -> std::io::Result<()> {
+    let engine = Engine::default();
     loop {
-        //accept incoming connection
-        let (socket, _) = listner.accept().await.unwrap();
-        let db = db.clone();
+        let (socket, _) = listener.accept().await?;
+        tokio::spawn(connection(socket, engine.clone()));
+    }
+}
 
-        spawn(async move {
-            let (reader, mut writer) = socket.into_split();
-            let mut reader = BufReader::new(reader);
-            let mut buffer = String::new();
-
-            while reader.read_line(&mut buffer).await.unwrap() > 0 {
-                let response = command_parser(&db, buffer.trim())
-                    .await
-                    .unwrap_or_else(|e| format!("-ERR {}\r\n", e));
-
-                writer.write_all(response.as_bytes()).await.unwrap();
-                buffer.clear();
-            }
-        });
+async fn connection(socket: TcpStream, engine: Engine) -> std::io::Result<()> {
+    let (reader, mut writer) = socket.into_split();
+    let mut reader = BufReader::new(reader);
+    loop {
+        match read_request(&mut reader).await {
+            Ok(Some(args)) => writer.write_all(&engine.execute(&args).await).await?,
+            Ok(None) => return Ok(()),
+            Err(_) => return writer.write_all(b"-ERR protocol error\r\n").await,
+        }
     }
 }
