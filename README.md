@@ -53,6 +53,39 @@ Each type has its own namespace. A key can exist in multiple namespaces.
 returns 1 if any existed. String expiry is lazy. Plain `SET` clears an earlier
 deadline. `INCR` preserves a live deadline and checks signed 64-bit overflow.
 
+## Try it
+
+Start the server with `cargo run --locked`. It listens on `127.0.0.1:7635`.
+Any RESP2 client can send the commands listed above.
+
+In another terminal, run `redis-cli -2 -h 127.0.0.1 -p 7635`.
+This session was recorded with `redis-cli` 7.0.15.
+
+```text
+127.0.0.1:7635> SET n 41
+OK
+127.0.0.1:7635> GET n
+"41"
+127.0.0.1:7635> INCR n
+(integer) 42
+127.0.0.1:7635> LPUSH l a
+(integer) 1
+127.0.0.1:7635> LRANGE l 0 -1
+1) "a"
+127.0.0.1:7635> SADD s blue
+(integer) 1
+127.0.0.1:7635> SMEMBERS s
+1) "blue"
+127.0.0.1:7635> ZADD z 2.5 alice
+(integer) 1
+127.0.0.1:7635> ZRANGE z 0 -1 withscores
+1) "alice"
+2) "2.5"
+127.0.0.1:7635> DEL n
+(integer) 1
+127.0.0.1:7635> quit
+```
+
 ## Concurrency
 
 Tokio runs one task per TCP connection and processes pipelined commands in
